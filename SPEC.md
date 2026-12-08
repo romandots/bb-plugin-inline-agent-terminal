@@ -1,0 +1,49 @@
+# Inline Agent Terminal — spec
+
+## Goal
+
+A user-controlled terminal for the agent inside a bb thread, like the inline
+terminal in Claude Code desktop: the agent shows a command, the user runs it
+with one click, the agent reads the output.
+
+## Acceptance
+
+1. The agent proposes a command; the thread shows a card with the command and
+   Run / Decline. Nothing runs before Run.
+2. Run starts the command in the thread's environment (thread working
+   directory, thread machine); the card streams output and shows the status.
+3. The agent gets status, exit code and an output tail; a decline or stop is
+   reported as such.
+4. A session belongs to its thread: other threads cannot read or run it.
+5. The card survives reloads of the page (state in plugin storage).
+
+## Design
+
+- **Backend (`server.ts`).** Sessions `{ id, threadId, command, status,
+  exitCode, output, … }` live in memory and in `bb.storage.kv`
+  (`session:<id>`). Statuses: `proposed → running → exited | stopped | failed`,
+  or `proposed → declined`.
+  - Agent tools: `terminal_propose` (creates a `proposed` session, returns
+    `::agent-terminal{id="…"}`), `terminal_wait` (blocks until a final status,
+    the timeout or thread stop).
+  - RPC for the card: `get`, `run`, `decline`, `stop`, each checked against the
+    message's `threadId`; tag `session:<id>` is invalidated on changes
+    (throttled to 250 ms while output streams).
+  - Run = `bb.sdk.terminals.create({ scope: { kind: "thread" }, start: { mode:
+    "command" } })`, then polling `terminals.output` every 300 ms until the
+    terminal exits or closes; the exited terminal is closed afterwards.
+  - Output: ANSI stripped, `\r` applied, tail of 64 KB kept (KV values cap at
+    256 KB); raw text capped at 1 MB in memory.
+- **Frontend (`app.tsx`).** `messageDirective` `agent-terminal` renders the
+  card; it reads the session with `experimental_useRpcQuery` and opens the
+  live session in bb's terminal panel with `experimental_openTerminal`.
+
+## Decisions
+
+- 2026-12-08: the command runs as the terminal's process (`start.mode =
+  "command"`) rather than typed into a shell, so the exit code comes from the
+  terminal itself without marker parsing.
+- 2026-12-08: a directive in the reply, not a composer form
+  (`bb.ui.requestInput`), so the terminal stays inline in the transcript.
+- 2026-12-08: no reattach after a plugin reload; a running session is marked
+  failed instead (simpler, rare case).
