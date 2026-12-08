@@ -12,7 +12,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
-import { DIRECTIVE, rpcContract, sessionIdSchema, type Session } from "./lib/contract";
+import { DIRECTIVE, HIDDEN_CHARS, rpcContract, sessionIdSchema, type Session } from "./lib/contract";
 
 function statusLine(session: Session, now: number): string {
   const elapsed =
@@ -88,7 +88,7 @@ function SessionCard({ id, threadId }: { id: string; threadId: string }) {
     );
   }
 
-  const act = (method: "run" | "decline" | "stop") => {
+  const act = (method: "run" | "stop") => {
     setBusy(true);
     setActionError(null);
     rpc
@@ -108,7 +108,7 @@ function SessionCard({ id, threadId }: { id: string; threadId: string }) {
         </span>
         {session.status === "proposed" ? (
           <>
-            <Button size="sm" variant="ghost" disabled={busy} onClick={() => act("decline")} aria-label="Don't run">
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => act("stop")} aria-label="Don't run">
               <Icon name="X" />
               Decline
             </Button>
@@ -141,6 +141,11 @@ function SessionCard({ id, threadId }: { id: string; threadId: string }) {
         <span className="select-none text-muted-foreground">$ </span>
         {session.command}
       </pre>
+      {session.status === "proposed" && HIDDEN_CHARS.test(session.command) ? (
+        <p className="m-0 border-t border-border/60 px-3 py-1.5 text-xs text-destructive">
+          The command contains invisible or direction-changing characters, so what runs may differ from what you see.
+        </p>
+      ) : null}
       {session.status === "proposed" || session.status === "declined" ? null : (
         <pre
           ref={outputRef}

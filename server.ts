@@ -27,7 +27,8 @@ const VIEW_MAX = 64_000;
 const AGENT_MAX = 16_000;
 const POLL_MS = 300;
 const PERSIST_MS = 3_000;
-const INVALIDATE_MS = 250;
+/** Consecutive failed output reads before the session counts as lost. */
+const MAX_POLL_ERRORS = 10;
 const COLS = 120;
 const ROWS = 32;
 
@@ -35,13 +36,7 @@ const storageKey = (id: string) => `session:${id}`;
 
 interface Live {
   session: Session;
-  raw: string;
-  decoder: TextDecoder;
-  nextSeq: number;
   stopRequested: boolean;
-  waiters: Set<(force?: boolean) => void>;
-  persistedAt: number;
-  invalidateTimer: ReturnType<typeof setTimeout> | null;
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -92,51 +87,17 @@ export function describe(session: Session, maxChars = AGENT_MAX): string {
 }
 
 export default async function plugin(bb: BbPluginApi) {
-  const live = new Map<string, Live>();
+  // One promise per session id, so concurrent loads share one entry.
+  const live = new Map<string, Promise<Live | null>>();
   let disposed = false;
 
-  function invalidateSoon(entry: Live) {
-    if (entry.invalidateTimer !== null) return;
-    entry.invalidateTimer = setTimeout(() => {
-      entry.invalidateTimer = null;
-      bb.rpc.experimental_invalidate([sessionTag(entry.session.id)]);
-    }, INVALIDATE_MS);
-  }
+  const invalidate = (id: string) => bb.rpc.experimental_invalidate([sessionTag(id)]);
+  const persist = (session: Session) => bb.storage.kv.set(storageKey(session.id), session);
 
-  async function persist(entry: Live) {
-    entry.persistedAt = Date.now();
-    await bb.storage.kv.set(storageKey(entry.session.id), entry.session);
-  }
-
-  /** Publishes a state change: storage, open cards, and waiting tools. */
-  async function changed(entry: Live, { final = false } = {}) {
-    if (final || Date.now() - entry.persistedAt >= PERSIST_MS) await persist(entry);
-    if (final) {
-      if (entry.invalidateTimer !== null) clearTimeout(entry.invalidateTimer);
-      entry.invalidateTimer = null;
-      bb.rpc.experimental_invalidate([sessionTag(entry.session.id)]);
-    } else {
-      invalidateSoon(entry);
-    }
-    for (const wake of entry.waiters) wake();
-  }
-
-  async function load(id: string): Promise<Live | null> {
-    const cached = live.get(id);
-    if (cached) return cached;
+  async function readStored(id: string): Promise<Live | null> {
     const stored = sessionSchema.safeParse(await bb.storage.kv.get(storageKey(id)));
     if (!stored.success) return null;
-    const entry: Live = {
-      session: stored.data,
-      raw: "",
-      decoder: new TextDecoder(),
-      nextSeq: 0,
-      stopRequested: false,
-      waiters: new Set(),
-      persistedAt: Date.now(),
-      invalidateTimer: null,
-    };
-    live.set(id, entry);
+    const entry: Live = { session: stored.data, stopRequested: false };
     if (entry.session.status === "running") {
       // A previous plugin instance was polling it; that loop is gone.
       Object.assign(entry.session, {
@@ -144,7 +105,17 @@ export default async function plugin(bb: BbPluginApi) {
         error: "the plugin reloaded while the command ran; its output stops here",
         finishedAt: Date.now(),
       } satisfies Partial<Session>);
-      await persist(entry);
+      await persist(entry.session);
+    }
+    return entry;
+  }
+
+  function load(id: string): Promise<Live | null> {
+    let entry = live.get(id);
+    if (entry === undefined) {
+      entry = readStored(id);
+      live.set(id, entry);
+      entry.then((found) => found ?? live.delete(id), () => live.delete(id));
     }
     return entry;
   }
@@ -157,61 +128,87 @@ export default async function plugin(bb: BbPluginApi) {
     return entry;
   }
 
-  function appendOutput(entry: Live, text: string) {
-    entry.raw += text;
-    if (entry.raw.length > RAW_MAX) {
-      entry.raw = entry.raw.slice(entry.raw.length - RAW_MAX);
-      entry.session.truncated = true;
-    }
-    const view = tail(toPlainText(entry.raw), VIEW_MAX);
-    entry.session.output = view.text;
-    if (view.truncated) entry.session.truncated = true;
-  }
-
   async function finish(entry: Live, patch: Partial<Session>) {
     Object.assign(entry.session, { finishedAt: Date.now(), ...patch });
-    await changed(entry, { final: true });
+    invalidate(entry.session.id);
+    await persist(entry.session).catch((error) => bb.log.warn(`persist failed: ${(error as Error).message}`));
   }
 
+  /** Streams a running terminal's output into the session until it ends. */
   async function pump(entry: Live, terminalId: string) {
-    try {
-      for (;;) {
+    const { session } = entry;
+    const decoder = new TextDecoder();
+    let raw = "";
+    let nextSeq = 0;
+    let errors = 0;
+    let persistedAt = Date.now();
+    while (!disposed) {
+      let out;
+      try {
+        out = await bb.sdk.terminals.output({ terminalId, sinceSeq: nextSeq });
+        errors = 0;
+      } catch (error) {
         if (disposed) return;
-        const out = await bb.sdk.terminals.output({ terminalId, sinceSeq: entry.nextSeq });
-        if (out.truncated) entry.session.truncated = true;
-        if (out.chunks.length > 0) {
-          for (const chunk of out.chunks) {
-            appendOutput(entry, entry.decoder.decode(Buffer.from(chunk.dataBase64, "base64"), { stream: true }));
-          }
-          entry.nextSeq = out.nextSeq;
-          await changed(entry);
+        if (entry.stopRequested) return finish(entry, { status: "stopped" });
+        if (++errors < MAX_POLL_ERRORS) {
+          await sleep(POLL_MS * errors);
+          continue;
         }
-        if (out.status === "exited" || out.closeReason !== null) {
-          await finish(
-            entry,
-            entry.stopRequested
-              ? { status: "stopped", exitCode: out.exitCode }
-              : out.status === "exited"
-                ? { status: "exited", exitCode: out.exitCode }
-                : { status: "failed", exitCode: out.exitCode, error: `terminal closed (${out.closeReason})` },
-          );
-          break;
-        }
-        await sleep(POLL_MS);
+        // The command may still run; leave its terminal for the user.
+        return finish(entry, { status: "failed", error: `lost the terminal: ${(error as Error).message}` });
       }
-    } catch (error) {
-      await finish(entry, { status: "failed", error: `lost the terminal: ${(error as Error).message}` });
+      const ended = out.status === "exited" || out.closeReason !== null;
+      if (out.truncated) {
+        session.truncated = true;
+        decoder.decode(); // drop a multibyte sequence split by the skipped chunks
+      }
+      if (out.chunks.length > 0 || ended) {
+        for (const chunk of out.chunks) {
+          raw += decoder.decode(Buffer.from(chunk.dataBase64, "base64"), { stream: true });
+        }
+        if (ended) raw += decoder.decode();
+        if (raw.length > RAW_MAX) {
+          raw = raw.slice(raw.length - RAW_MAX);
+          session.truncated = true;
+        }
+        const view = tail(toPlainText(raw), VIEW_MAX);
+        session.output = view.text;
+        if (view.truncated) session.truncated = true;
+        nextSeq = out.nextSeq;
+      }
+      if (ended) {
+        const byUser = entry.stopRequested || out.closeReason === "user";
+        await finish(
+          entry,
+          byUser
+            ? { status: "stopped", exitCode: out.exitCode }
+            : out.status === "exited"
+              ? { status: "exited", exitCode: out.exitCode }
+              : { status: "failed", exitCode: out.exitCode, error: `terminal closed (${out.closeReason})` },
+        );
+        // An exited session holds no process; drop it from the host's list.
+        bb.sdk.terminals.close({ terminalId, mode: "force" }).catch(() => {});
+        return;
+      }
+      if (out.chunks.length > 0) {
+        invalidate(session.id);
+        if (Date.now() - persistedAt >= PERSIST_MS) {
+          persistedAt = Date.now();
+          await persist(session).catch(() => {});
+        }
+      }
+      await sleep(POLL_MS);
     }
-    // An exited session holds no process; drop it from the host's list.
-    bb.sdk.terminals.close({ terminalId, mode: "force" }).catch(() => {});
   }
 
   async function run(entry: Live): Promise<Session> {
     const { session } = entry;
     if (session.status !== "proposed") return session;
+    // Synchronous claim: a second Run sees "running" and returns.
     Object.assign(session, { status: "running", startedAt: Date.now() } satisfies Partial<Session>);
-    await changed(entry, { final: true });
     try {
+      await persist(session);
+      invalidate(session.id);
       const terminal = await bb.sdk.terminals.create({
         scope: { kind: "thread", threadId: session.threadId },
         cols: COLS,
@@ -220,7 +217,13 @@ export default async function plugin(bb: BbPluginApi) {
         start: { mode: "command", command: session.command },
       });
       session.terminalId = terminal.id;
-      await changed(entry, { final: true });
+      if (entry.stopRequested || disposed) {
+        await bb.sdk.terminals.close({ terminalId: terminal.id, mode: "force" }).catch(() => {});
+        await finish(entry, { status: "stopped" });
+        return session;
+      }
+      await persist(session);
+      invalidate(session.id);
       void pump(entry, terminal.id);
     } catch (error) {
       await finish(entry, { status: "failed", error: `could not start: ${(error as Error).message}` });
@@ -228,13 +231,17 @@ export default async function plugin(bb: BbPluginApi) {
     return session;
   }
 
+  /** Decline a proposed command, or stop a running one. */
   async function stop(entry: Live): Promise<Session> {
     const { session } = entry;
     if (session.status === "proposed") {
       await finish(entry, { status: "declined" });
-    } else if (session.status === "running" && session.terminalId !== null) {
+    } else if (session.status === "running") {
       entry.stopRequested = true;
-      await bb.sdk.terminals.close({ terminalId: session.terminalId, mode: "force" });
+      // Without a terminal id, run() is still creating it and closes it itself.
+      if (session.terminalId !== null) {
+        await bb.sdk.terminals.close({ terminalId: session.terminalId, mode: "force" });
+      }
     }
     return session;
   }
@@ -242,11 +249,6 @@ export default async function plugin(bb: BbPluginApi) {
   bb.rpc.register(rpcContract, {
     get: async ({ id, threadId }) => (await loadFor(id, threadId)).session,
     run: async ({ id, threadId }) => run(await loadFor(id, threadId)),
-    decline: async ({ id, threadId }) => {
-      const entry = await loadFor(id, threadId);
-      if (entry.session.status === "proposed") await finish(entry, { status: "declined" });
-      return entry.session;
-    },
     stop: async ({ id, threadId }) => stop(await loadFor(id, threadId)),
   });
 
@@ -259,7 +261,8 @@ export default async function plugin(bb: BbPluginApi) {
     instructions:
       "Inline terminal: use terminal_propose when the user wants to see and approve the commands you run, asks for the inline terminal, or when a command must run under the user's control (commit/push guarded to the user's terminal, deploys, interactive logins, anything destructive). Routine read-only commands stay with your own shell tool. " +
       "After terminal_propose, write its directive line, exactly as returned, as a standalone line of your reply, outside code fences, so the user sees the terminal card; then call terminal_wait with the session id to get the exit code and output. " +
-      "If terminal_wait says the session is still waiting or running, call it again or tell the user what you are waiting for. A declined session means the user refused: ask before trying something else.",
+      "If terminal_wait says the session is still waiting or running, call it again or tell the user what you are waiting for. A declined session means the user refused: ask before trying something else. " +
+      "Never start a proposed session yourself (for example through the plugin's RPC): only the user runs it.",
     presentation: {
       label: { pending: "Proposing a terminal command", completed: "Proposed a terminal command" },
       icon: { glyph: "Terminal" },
@@ -291,18 +294,8 @@ export default async function plugin(bb: BbPluginApi) {
         startedAt: null,
         finishedAt: null,
       };
-      const entry: Live = {
-        session,
-        raw: "",
-        decoder: new TextDecoder(),
-        nextSeq: 0,
-        stopRequested: false,
-        waiters: new Set(),
-        persistedAt: 0,
-        invalidateTimer: null,
-      };
-      live.set(session.id, entry);
-      await persist(entry);
+      await persist(session);
+      live.set(session.id, Promise.resolve({ session, stopRequested: false }));
       return [
         `Session ${session.id} proposed. Put this line in your reply now, on its own line and outside code fences:`,
         directive(session.id),
@@ -331,22 +324,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
       const deadline = Date.now() + timeoutSeconds * 1_000;
       while (!FINAL.has(entry.session.status) && Date.now() < deadline && !signal?.aborted && !disposed) {
-        await new Promise<void>((resolve) => {
-          const done = () => {
-            clearTimeout(timer);
-            entry.waiters.delete(wake);
-            signal?.removeEventListener("abort", done);
-            resolve();
-          };
-          // Output changes wake waiters too; only a status change ends the wait.
-          const before = entry.session.status;
-          const wake = (force?: boolean) => {
-            if (force || entry.session.status !== before) done();
-          };
-          const timer = setTimeout(done, Math.max(0, deadline - Date.now()));
-          entry.waiters.add(wake);
-          signal?.addEventListener("abort", done, { once: true });
-        });
+        await sleep(Math.min(POLL_MS, Math.max(0, deadline - Date.now())));
       }
       return describe(entry.session, maxOutputChars);
     },
@@ -354,10 +332,6 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.onDispose(() => {
     disposed = true;
-    for (const entry of live.values()) {
-      if (entry.invalidateTimer !== null) clearTimeout(entry.invalidateTimer);
-      for (const wake of [...entry.waiters]) wake(true);
-    }
   });
   bb.log.info("loaded");
 }

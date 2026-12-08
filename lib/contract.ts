@@ -48,6 +48,9 @@ const tags = ({ id }: Target) => [sessionTag(id)];
 export const rpcContract = {
   get: { input: target, output: sessionSchema, tags },
   run: { input: target, output: sessionSchema, tags },
-  decline: { input: target, output: sessionSchema, tags },
+  /** Declines a proposed session or stops a running one. */
   stop: { input: target, output: sessionSchema, tags },
 } satisfies PluginRpcContract;
+
+/** Characters that make the shown command differ from what runs: bidi controls, zero-width, other invisible controls. */
+export const HIDDEN_CHARS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/;

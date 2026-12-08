@@ -26,12 +26,15 @@ with one click, the agent reads the output.
   - Agent tools: `terminal_propose` (creates a `proposed` session, returns
     `::agent-terminal{id="…"}`), `terminal_wait` (blocks until a final status,
     the timeout or thread stop).
-  - RPC for the card: `get`, `run`, `decline`, `stop`, each checked against the
-    message's `threadId`; tag `session:<id>` is invalidated on changes
-    (throttled to 250 ms while output streams).
+  - RPC for the card: `get`, `run`, `stop` (declines a proposed session, stops
+    a running one), each matched against the message's `threadId`; tag
+    `session:<id>` is invalidated on every poll that brought output.
   - Run = `bb.sdk.terminals.create({ scope: { kind: "thread" }, start: { mode:
     "command" } })`, then polling `terminals.output` every 300 ms until the
-    terminal exits or closes; the exited terminal is closed afterwards.
+    terminal exits or closes; the exited terminal is closed afterwards. Ten
+    failed reads in a row mark the session failed but leave the terminal
+    running. Stop pressed while the terminal is being created closes it as
+    soon as it exists.
   - Output: ANSI stripped, `\r` applied, tail of 64 KB kept (KV values cap at
     256 KB); raw text capped at 1 MB in memory.
 - **Frontend (`app.tsx`).** `messageDirective` `agent-terminal` renders the
@@ -47,3 +50,7 @@ with one click, the agent reads the output.
   (`bb.ui.requestInput`), so the terminal stays inline in the transcript.
 - 2026-12-08: no reattach after a plugin reload; a running session is marked
   failed instead (simpler, rare case).
+- 2026-12-08: the Run gate is enforced only by the UI. bb's plugin RPC
+  does not tell the app from the CLI or an agent, so an agent with its own
+  shell can bypass it; documented in the README, forbidden in the tool
+  instructions.

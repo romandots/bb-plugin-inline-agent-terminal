@@ -9,11 +9,14 @@ function fakeTerminals(script: Out[]) {
   const created: unknown[] = [];
   const closed: string[] = [];
   let reads = 0;
+  const hooks = { beforeCreate: Promise.resolve() };
   return {
     created,
     closed,
+    hooks,
     terminals: {
       create: async (args: unknown) => {
+        await hooks.beforeCreate;
         created.push(args);
         return { id: "term_1" };
       },
@@ -66,7 +69,7 @@ it("runs only after the user presses Run and returns output to the agent", async
 
 it("reports a declined command without running it", async () => {
   const { fake, harness, id } = await setup([]);
-  await harness.behavior.callRpc("decline", { id, threadId: "thr_1" });
+  await harness.behavior.callRpc("stop", { id, threadId: "thr_1" });
   const result = text(await harness.behavior.callAgentTool("terminal_wait", { sessionId: id, timeoutSeconds: 1 }, { threadId: "thr_1" }));
   expect(result).toContain("declined");
   expect(fake.created).toHaveLength(0);
@@ -88,4 +91,28 @@ it("hides a session from another thread", async () => {
   await expect(harness.behavior.callRpc("run", { id, threadId: "thr_other" })).rejects.toThrow();
   const result = await harness.behavior.callAgentTool("terminal_wait", { sessionId: id }, { threadId: "thr_other" });
   expect(text(result)).toContain("No terminal session");
+});
+
+it("stops a command the user stopped while its terminal was being created", async () => {
+  const { fake, harness, id } = await setup([]);
+  let release!: () => void;
+  fake.hooks.beforeCreate = new Promise<void>((resolve) => (release = resolve));
+  const running = harness.behavior.callRpc("run", { id, threadId: "thr_1" });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await harness.behavior.callRpc("stop", { id, threadId: "thr_1" });
+  release();
+  await running;
+  const result = text(await harness.behavior.callAgentTool("terminal_wait", { sessionId: id, timeoutSeconds: 2 }, { threadId: "thr_1" }));
+  expect(result).toContain("stopped by the user");
+  expect(fake.closed).toEqual(["term_1"]);
+});
+
+it("starts one terminal when Run is pressed twice", async () => {
+  const exited: Out = { chunks: [], status: "exited", exitCode: 0, closeReason: "process-exit", nextSeq: 0, truncated: false };
+  const { fake, harness, id } = await setup([exited]);
+  await Promise.all([
+    harness.behavior.callRpc("run", { id, threadId: "thr_1" }),
+    harness.behavior.callRpc("run", { id, threadId: "thr_1" }),
+  ]);
+  expect(fake.created).toHaveLength(1);
 });

@@ -53,6 +53,14 @@ their final state. The card keeps the last 64 KB.
   see or run them.
 - If the plugin reloads while a command runs, the session is marked failed and
   its output stops at that point.
+- **Run is a UI gate, not a sandbox.** bb serves plugin RPC to the app, the
+  `bb` CLI and agents alike, so an agent with its own unrestricted shell could
+  call the `run` method directly. The tool instructions forbid it; do not rely
+  on this plugin to confine an agent that already has shell access.
+- The card warns when a command contains invisible or direction-changing
+  characters, since the text you see may then differ from what runs.
+- Sessions stay in plugin storage (up to 64 KB of output each); there is no
+  cleanup yet.
 
 ## Development
 
