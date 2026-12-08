@@ -16,7 +16,7 @@ command right in the thread, you press **Run**, and it reads the output.
 Nothing runs until you press Run. The command then runs in a terminal in the
 thread's own environment and working directory, on whatever machine the thread
 lives on. Commands, statuses and the last 64 KB of output are kept in the
-plugin's storage so the card survives a reload.
+plugin's storage for 14 days, so the card survives a reload.
 
 ## For agents
 

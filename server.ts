@@ -29,6 +29,8 @@ const POLL_MS = 300;
 const PERSIST_MS = 3_000;
 /** Consecutive failed output reads before the session counts as lost. */
 const MAX_POLL_ERRORS = 10;
+/** Sessions untouched this long are deleted, except running ones. */
+export const RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
 const COLS = 120;
 const ROWS = 32;
 
@@ -123,7 +125,7 @@ export default async function plugin(bb: BbPluginApi) {
   async function loadFor(id: string, threadId: string): Promise<Live> {
     const entry = await load(id);
     if (entry === null || entry.session.threadId !== threadId) {
-      throw new Error(`No terminal session ${id} in this thread`);
+      throw new Error(`No terminal session ${id} in this thread; sessions are kept for 14 days`);
     }
     return entry;
   }
@@ -328,6 +330,28 @@ export default async function plugin(bb: BbPluginApi) {
       }
       return describe(entry.session, maxOutputChars);
     },
+  });
+
+  /** Deletes sessions that finished, or were never run, more than RETENTION_MS ago. */
+  async function prune(now = Date.now()): Promise<number> {
+    let removed = 0;
+    for (const key of await bb.storage.kv.list("session:")) {
+      const parsed = sessionSchema.safeParse(await bb.storage.kv.get(key));
+      if (parsed.success) {
+        const { id, status, finishedAt, createdAt } = parsed.data;
+        if (status === "running") continue;
+        if (now - (finishedAt ?? createdAt) < RETENTION_MS) continue;
+        live.delete(id);
+      }
+      await bb.storage.kv.delete(key);
+      removed++;
+    }
+    return removed;
+  }
+
+  bb.background.schedule("prune-sessions", "17 4 * * *", async () => {
+    const removed = await prune();
+    if (removed > 0) bb.log.info(`pruned ${removed} terminal sessions`);
   });
 
   bb.onDispose(() => {

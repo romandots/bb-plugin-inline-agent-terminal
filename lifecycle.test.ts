@@ -1,6 +1,6 @@
 import { afterEach, expect, it } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
-import plugin from "./server";
+import plugin, { RETENTION_MS } from "./server";
 
 type Out = { chunks: { seq: number; dataBase64: string }[]; status: string; exitCode: number | null; closeReason: string | null; nextSeq: number; truncated: boolean };
 
@@ -115,4 +115,19 @@ it("starts one terminal when Run is pressed twice", async () => {
     harness.behavior.callRpc("run", { id, threadId: "thr_1" }),
   ]);
   expect(fake.created).toHaveLength(1);
+});
+
+it("prunes sessions older than the retention window and keeps fresh ones", async () => {
+  const fake = fakeTerminals([]);
+  const { bb, harness } = createFakePluginHost({ pluginId: "inline-agent-terminal", sdk: { terminals: fake.terminals } as never });
+  await plugin(bb);
+  dispose = () => harness.lifecycle.dispose();
+  const propose = async (command: string) =>
+    /Session (\w+) proposed/.exec(text(await harness.behavior.callAgentTool("terminal_propose", { command }, { threadId: "thr_1" })))![1];
+  const old = { id: await propose("old") };
+  const stored = await bb.storage.kv.get<Record<string, unknown>>(`session:${old.id}`);
+  await bb.storage.kv.set(`session:${old.id}`, { ...stored, createdAt: Date.now() - RETENTION_MS - 1 });
+  const fresh = await propose("new");
+  await harness.behavior.runSchedule("prune-sessions");
+  expect(await bb.storage.kv.list("session:")).toEqual([`session:${fresh}`]);
 });

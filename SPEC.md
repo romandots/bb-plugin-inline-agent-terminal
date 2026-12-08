@@ -50,6 +50,8 @@ with one click, the agent reads the output.
   (`bb.ui.requestInput`), so the terminal stays inline in the transcript.
 - 2026-12-08: no reattach after a plugin reload; a running session is marked
   failed instead (simpler, rare case).
+- 2026-12-08: a daily schedule deletes sessions finished (or proposed and
+  never run) more than 14 days ago; running ones are kept.
 - 2026-12-08: the Run gate is enforced only by the UI. bb's plugin RPC
   does not tell the app from the CLI or an agent, so an agent with its own
   shell can bypass it; documented in the README, forbidden in the tool

@@ -1,12 +1,13 @@
 {
   "name": "bb-plugin-inline-agent-terminal",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "type": "module",
   "keywords": [
     "bb-plugin",
     "terminal",
-    "agent",
-    "shell"
+    "shell",
+    "command-approval",
+    "agent-tools"
   ],
   "engines": {
     "bb": ">=0.51",
@@ -14,14 +15,19 @@
   },
   "bb": {
     "name": "Inline Agent Terminal",
-    "description": "The agent proposes shell commands in an inline terminal card; you press Run, the agent reads the output.",
+    "description": "Approve each shell command the agent wants to run with one click, and watch its output in a terminal card inside the thread.",
     "branding": {
       "icon": "Terminal"
     },
     "server": "./server.ts",
     "app": "./app.tsx"
   },
-  "bbMarketplace": {},
+  "bbMarketplace": {
+    "category": "thread-content",
+    "secondaryCategories": [
+      "command-line"
+    ]
+  },
   "dependencies": {
     "@radix-ui/react-slot": "^1.5.0",
     "zod": "^4.6.5"

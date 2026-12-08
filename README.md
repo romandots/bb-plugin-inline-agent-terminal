@@ -59,8 +59,9 @@ their final state. The card keeps the last 64 KB.
   on this plugin to confine an agent that already has shell access.
 - The card warns when a command contains invisible or direction-changing
   characters, since the text you see may then differ from what runs.
-- Sessions stay in plugin storage (up to 64 KB of output each); there is no
-  cleanup yet.
+- Sessions stay in plugin storage (up to 64 KB of output each) for 14 days
+  after they finish or since an unanswered proposal; a daily schedule deletes
+  older ones, and their cards then show the session as unavailable.
 
 ## Development
 
