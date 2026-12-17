@@ -11,6 +11,7 @@ import { z } from "zod";
 import {
   DIRECTIVE,
   FINAL,
+  proposalsTag,
   rpcContract,
   sessionIdSchema,
   sessionSchema,
@@ -94,6 +95,7 @@ export default async function plugin(bb: BbPluginApi) {
   let disposed = false;
 
   const invalidate = (id: string) => bb.rpc.experimental_invalidate([sessionTag(id)]);
+  const invalidateProposals = (threadId: string) => bb.rpc.experimental_invalidate([proposalsTag(threadId)]);
   const persist = (session: Session) => bb.storage.kv.set(storageKey(session.id), session);
 
   async function readStored(id: string): Promise<Live | null> {
@@ -134,6 +136,9 @@ export default async function plugin(bb: BbPluginApi) {
     Object.assign(entry.session, { finishedAt: Date.now(), ...patch });
     invalidate(entry.session.id);
     await persist(entry.session).catch((error) => bb.log.warn(`persist failed: ${(error as Error).message}`));
+    if (entry.session.status === "declined" || entry.session.status === "failed") {
+      invalidateProposals(entry.session.threadId);
+    }
   }
 
   /** Streams a running terminal's output into the session until it ends. */
@@ -211,6 +216,7 @@ export default async function plugin(bb: BbPluginApi) {
     try {
       await persist(session);
       invalidate(session.id);
+      invalidateProposals(session.threadId);
       const terminal = await bb.sdk.terminals.create({
         scope: { kind: "thread", threadId: session.threadId },
         cols: COLS,
@@ -249,6 +255,16 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   bb.rpc.register(rpcContract, {
+    proposals: async ({ threadId }) => {
+      const proposals: Session[] = [];
+      for (const key of await bb.storage.kv.list("session:")) {
+        const stored = sessionSchema.safeParse(await bb.storage.kv.get(key));
+        if (stored.success && stored.data.threadId === threadId && stored.data.status === "proposed") {
+          proposals.push(stored.data);
+        }
+      }
+      return proposals.sort((a, b) => a.createdAt - b.createdAt).map(({ id }) => id);
+    },
     get: async ({ id, threadId }) => (await loadFor(id, threadId)).session,
     run: async ({ id, threadId }) => run(await loadFor(id, threadId)),
     stop: async ({ id, threadId }) => stop(await loadFor(id, threadId)),
@@ -262,7 +278,7 @@ export default async function plugin(bb: BbPluginApi) {
       "Propose a shell command to run in an inline terminal inside this thread. The user sees the command and runs it with the Run button; nothing runs before that. Returns a session id and a directive to put in your reply.",
     instructions:
       "Inline terminal: use terminal_propose when the user wants to see and approve the commands you run, asks for the inline terminal, or when a command must run under the user's control (commit/push guarded to the user's terminal, deploys, interactive logins, anything destructive). Routine read-only commands stay with your own shell tool. " +
-      "After terminal_propose, write its directive line, exactly as returned, as a standalone line of your reply, outside code fences, so the user sees the terminal card; then call terminal_wait with the session id to get the exit code and output. " +
+      "The proposed command appears above the message composer. After terminal_propose, write its directive line, exactly as returned, as a standalone line of your reply, outside code fences, to keep the terminal and its output in the transcript; then call terminal_wait with the session id to get the exit code and output. " +
       "If terminal_wait says the session is still waiting or running, call it again or tell the user what you are waiting for. A declined session means the user refused: ask before trying something else. " +
       "Never start a proposed session yourself (for example through the plugin's RPC): only the user runs it.",
     presentation: {
@@ -298,6 +314,7 @@ export default async function plugin(bb: BbPluginApi) {
       };
       await persist(session);
       live.set(session.id, Promise.resolve({ session, stopRequested: false }));
+      invalidateProposals(threadId);
       return [
         `Session ${session.id} proposed. Put this line in your reply now, on its own line and outside code fences:`,
         directive(session.id),
@@ -344,6 +361,7 @@ export default async function plugin(bb: BbPluginApi) {
         live.delete(id);
       }
       await bb.storage.kv.delete(key);
+      if (parsed.success && parsed.data.status === "proposed") invalidateProposals(parsed.data.threadId);
       removed++;
     }
     return removed;

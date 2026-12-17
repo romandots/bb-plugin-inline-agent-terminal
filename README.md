@@ -2,7 +2,10 @@
 
 A [bb](https://getbb.app) plugin that gives the agent a terminal inside the
 thread, under your control. The agent proposes a command, the thread shows it
-in a terminal card, you press **Run**, and the agent reads the output.
+in a terminal card, you press **Run**, and the agent reads the output. Pending
+commands also appear above the message composer, where you can run or decline
+them with the agent's reasoning collapsed. The card is dark in bb's light theme
+and light in bb's dark theme.
 
 ## Install
 
@@ -19,6 +22,7 @@ sequenceDiagram
   participant U as You (card in the thread)
   participant T as PTY in thread environment
   A->>P: terminal_propose(command)
+  P-->>U: pending command above the composer
   P-->>A: session id + ::agent-terminal{id="…"}
   A->>U: reply with the directive line → card with the command
   A->>P: terminal_wait(sessionId)

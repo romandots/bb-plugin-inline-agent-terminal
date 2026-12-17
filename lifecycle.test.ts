@@ -54,9 +54,11 @@ it("runs only after the user presses Run and returns output to the agent", async
   ]);
   expect(proposed).toContain(`::agent-terminal{id="${id}"}`);
   expect(fake.created).toHaveLength(0);
+  expect(await harness.behavior.callRpc("proposals", { threadId: "thr_1" })).toEqual([id]);
 
   const waiting = harness.behavior.callAgentTool("terminal_wait", { sessionId: id, timeoutSeconds: 5 }, { threadId: "thr_1" });
   await harness.behavior.callRpc("run", { id, threadId: "thr_1" });
+  expect(await harness.behavior.callRpc("proposals", { threadId: "thr_1" })).toEqual([]);
   const result = text(await waiting);
 
   expect(fake.created).toEqual([
@@ -73,6 +75,16 @@ it("reports a declined command without running it", async () => {
   const result = text(await harness.behavior.callAgentTool("terminal_wait", { sessionId: id, timeoutSeconds: 1 }, { threadId: "thr_1" }));
   expect(result).toContain("declined");
   expect(fake.created).toHaveLength(0);
+});
+
+it("lists stored proposals after reload, scoped to their thread until declined", async () => {
+  const { harness: original, id } = await setup([]);
+  const { harness } = await original.lifecycle.reload(plugin);
+  dispose = () => harness.lifecycle.dispose();
+  expect(await harness.behavior.callRpc("proposals", { threadId: "thr_1" })).toEqual([id]);
+  expect(await harness.behavior.callRpc("proposals", { threadId: "thr_other" })).toEqual([]);
+  await harness.behavior.callRpc("stop", { id, threadId: "thr_1" });
+  expect(await harness.behavior.callRpc("proposals", { threadId: "thr_1" })).toEqual([]);
 });
 
 it("marks a session the user stopped", async () => {
@@ -130,4 +142,5 @@ it("prunes sessions older than the retention window and keeps fresh ones", async
   const fresh = await propose("new");
   await harness.behavior.runSchedule("prune-sessions");
   expect(await bb.storage.kv.list("session:")).toEqual([`session:${fresh}`]);
+  expect(await harness.behavior.callRpc("proposals", { threadId: "thr_1" })).toEqual([fresh]);
 });

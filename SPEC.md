@@ -16,6 +16,8 @@ with one click, the agent reads the output.
    reported as such.
 4. A session belongs to its thread: other threads cannot read or run it.
 5. The card survives reloads of the page (state in plugin storage).
+6. Pending commands show Run / Decline above the composer even when bb collapses
+   the reasoning. Terminal cards use the opposite light or dark palette from bb.
 
 ## Design
 
@@ -40,6 +42,9 @@ with one click, the agent reads the output.
 - **Frontend (`app.tsx`).** `messageDirective` `agent-terminal` renders the
   card; it reads the session with `experimental_useRpcQuery` and opens the
   live session in bb's terminal panel with `experimental_openTerminal`.
+  The thread composer banner reuses the same card for pending command IDs from
+  the `proposals` RPC. Proposing, running, declining, or pruning a command
+  refreshes the pending list for its thread.
 
 ## Decisions
 

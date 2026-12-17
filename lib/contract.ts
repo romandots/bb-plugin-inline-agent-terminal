@@ -43,9 +43,15 @@ const target = z.object({ id: sessionIdSchema, threadId: z.string().min(1) }).st
 type Target = z.infer<typeof target>;
 
 export const sessionTag = (id: string) => `session:${id}`;
+export const proposalsTag = (threadId: string) => `proposals:${threadId}`;
 const tags = ({ id }: Target) => [sessionTag(id)];
 
 export const rpcContract = {
+  proposals: {
+    input: target.pick({ threadId: true }),
+    output: z.array(sessionIdSchema),
+    tags: ({ threadId }: Pick<Target, "threadId">) => [proposalsTag(threadId)],
+  },
   get: { input: target, output: sessionSchema, tags },
   run: { input: target, output: sessionSchema, tags },
   /** Declines a proposed session or stops a running one. */
